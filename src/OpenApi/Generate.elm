@@ -148,7 +148,9 @@ files { namespace, generateTodos, effectTypes, server, formats, warnOnMissingEnu
                 |> CliMonad.map List.concat
                 |> CliMonad.withPath (Common.UnsafeName (String.join "." namespace))
                 |> CliMonad.run
-                    SchemaUtils.oneOfDeclarations
+                    { oneOfDeclarations = SchemaUtils.oneOfDeclarations
+                    , externalTaggedOneOfDeclarations = SchemaUtils.externalTaggedOneOfDeclarations
+                    }
                     { openApi = apiSpec
                     , generateTodos = generateTodos
                     , enums = enums

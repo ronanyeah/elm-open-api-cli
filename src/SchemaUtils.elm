@@ -3,6 +3,8 @@ module SchemaUtils exposing
     , getRequestBody
     , getSchema
     , oneOfDeclarations
+    , externalTaggedOneOfDeclarations
+    , externalTaggedOneOfDeclaration
     , recordType
     , schemaToType
     , subschemaToEnumMaybe
@@ -900,6 +902,19 @@ exampleOfType seen type_ =
         Common.OneOf _ ( t, _ ) ->
             exampleOfType seen t.type_
 
+        Common.ExternalTaggedOneOf _ ( first, _ ) ->
+            case first.payload of
+                Nothing ->
+                    Json.Encode.string (Common.unwrapUnsafe first.tagName)
+                        |> CliMonad.succeed
+
+                Just payloadType ->
+                    exampleOfType seen payloadType
+                        |> CliMonad.map
+                            (\payloadExample ->
+                                Json.Encode.object [ ( Common.unwrapUnsafe first.tagName, payloadExample ) ]
+                            )
+
         Common.Enum ( t, _ ) ->
             Json.Encode.string (Common.unwrapUnsafe t)
                 |> CliMonad.succeed
@@ -1021,6 +1036,12 @@ typesIntersection seen lType rType =
 
         ( _, Common.OneOf _ alternatives ) ->
             typesIntersectionOneOf seen (NonEmpty.toList alternatives) lType
+
+        ( Common.ExternalTaggedOneOf _ _, _ ) ->
+            CliMonad.succeed IntersectionResult.MayIntersect
+
+        ( _, Common.ExternalTaggedOneOf _ _ ) ->
+            CliMonad.succeed IntersectionResult.MayIntersect
 
         ( Common.List _, Common.List _ ) ->
             -- Empty lists are not possible to distinguish
@@ -1421,6 +1442,9 @@ typeToString type_ =
         Common.OneOf _ _ ->
             "oneOf"
 
+        Common.ExternalTaggedOneOf _ _ ->
+            "oneOf"
+
         Common.Enum _ ->
             "enum"
 
@@ -1629,6 +1653,9 @@ typeToOneOfVariant { type_, documentation } =
         Common.OneOf oneOfName _ ->
             simple (Common.UnsafeName oneOfName)
 
+        Common.ExternalTaggedOneOf typeName _ ->
+            simple (Common.UnsafeName typeName)
+
         Common.Value ->
             simple (Common.UnsafeName "JsonEncodeValue")
 
@@ -1674,52 +1701,127 @@ oneOfType :
     List { type_ : Common.Type, documentation : Maybe String }
     -> CliMonad { type_ : Common.Type, documentation : Maybe String }
 oneOfType types =
-    types
-        |> CliMonad.combineMap typeToOneOfVariant
-        |> CliMonad.map
-            (\maybeVariants ->
-                case Maybe.Extra.combine maybeVariants |> Maybe.andThen NonEmpty.fromList of
-                    Nothing ->
-                        { type_ = Common.Value, documentation = Nothing }
+    case tryExternallyTaggedEnum types of
+        Just taggedVariants ->
+            let
+                sortedVariants : NonEmpty Common.ExternalTaggedVariantData
+                sortedVariants =
+                    NonEmpty.sortBy (\{ tagName } -> Common.unwrapUnsafe tagName) taggedVariants
 
-                    Just variants ->
-                        let
-                            sortedVariants :
-                                NonEmpty.NonEmpty
-                                    { name : Common.UnsafeName
-                                    , type_ : Common.Type
-                                    , documentation : Maybe String
-                                    }
-                            sortedVariants =
-                                NonEmpty.sortBy (\{ name } -> Common.unwrapUnsafe name) variants
+                readableName : String
+                readableName =
+                    sortedVariants
+                        |> NonEmpty.toList
+                        |> List.map (\v -> Common.toTypeName v.tagName)
+                        |> String.join "_Or_"
 
-                            names : List Common.UnsafeName
-                            names =
-                                List.map .name (NonEmpty.toList sortedVariants)
+                typeName : String
+                typeName =
+                    if String.length readableName > 200 then
+                        "OneOf" ++ String.fromInt (Murmur3.hashString 1234 readableName)
 
-                            readableName : String
-                            readableName =
-                                names
-                                    |> List.map Common.toTypeName
-                                    |> String.join "_Or_"
-                        in
-                        { type_ =
-                            Common.OneOf
-                                (if String.length readableName > 200 then
-                                    "OneOf" ++ String.fromInt (Murmur3.hashString 1234 readableName)
+                    else
+                        readableName
+            in
+            CliMonad.succeed
+                { type_ = Common.ExternalTaggedOneOf typeName sortedVariants
+                , documentation =
+                    sortedVariants
+                        |> NonEmpty.toList
+                        |> List.map (\{ tagName, documentation } -> Maybe.map (\doc -> " - " ++ Common.toValueName tagName ++ ": " ++ doc) documentation)
+                        |> joinIfNotEmpty "\n\n"
+                        |> Maybe.map (\doc -> "This is a tagged union. The alternatives are:\n\n" ++ doc)
+                }
 
-                                 else
-                                    readableName
-                                )
-                                sortedVariants
-                        , documentation =
-                            sortedVariants
-                                |> NonEmpty.toList
-                                |> List.map (\{ name, documentation } -> Maybe.map (\doc -> " - " ++ Common.toValueName name ++ ": " ++ doc) documentation)
-                                |> joinIfNotEmpty "\n\n"
-                                |> Maybe.map (\doc -> "This is a oneOf. The alternatives are:\n\n" ++ doc)
+        Nothing ->
+            types
+                |> CliMonad.combineMap typeToOneOfVariant
+                |> CliMonad.map
+                    (\maybeVariants ->
+                        case Maybe.Extra.combine maybeVariants |> Maybe.andThen NonEmpty.fromList of
+                            Nothing ->
+                                { type_ = Common.Value, documentation = Nothing }
+
+                            Just variants ->
+                                let
+                                    sortedVariants :
+                                        NonEmpty.NonEmpty
+                                            { name : Common.UnsafeName
+                                            , type_ : Common.Type
+                                            , documentation : Maybe String
+                                            }
+                                    sortedVariants =
+                                        NonEmpty.sortBy (\{ name } -> Common.unwrapUnsafe name) variants
+
+                                    names : List Common.UnsafeName
+                                    names =
+                                        List.map .name (NonEmpty.toList sortedVariants)
+
+                                    readableName : String
+                                    readableName =
+                                        names
+                                            |> List.map Common.toTypeName
+                                            |> String.join "_Or_"
+                                in
+                                { type_ =
+                                    Common.OneOf
+                                        (if String.length readableName > 200 then
+                                            "OneOf" ++ String.fromInt (Murmur3.hashString 1234 readableName)
+
+                                         else
+                                            readableName
+                                        )
+                                        sortedVariants
+                                , documentation =
+                                    sortedVariants
+                                        |> NonEmpty.toList
+                                        |> List.map (\{ name, documentation } -> Maybe.map (\doc -> " - " ++ Common.toValueName name ++ ": " ++ doc) documentation)
+                                        |> joinIfNotEmpty "\n\n"
+                                        |> Maybe.map (\doc -> "This is a oneOf. The alternatives are:\n\n" ++ doc)
+                                }
+                    )
+
+
+{-| Try to detect the externally-tagged enum pattern (common in Rust serde).
+Each variant is either:
+
+  - A single-value string enum (unit variant, no payload)
+  - An object with exactly one required property (data variant)
+
+-}
+tryExternallyTaggedEnum :
+    List { type_ : Common.Type, documentation : Maybe String }
+    -> Maybe (NonEmpty Common.ExternalTaggedVariantData)
+tryExternallyTaggedEnum types =
+    let
+        tryVariant : { type_ : Common.Type, documentation : Maybe String } -> Maybe Common.ExternalTaggedVariantData
+        tryVariant { type_, documentation } =
+            case type_ of
+                Common.Enum ( singleName, [] ) ->
+                    Just
+                        { tagName = singleName
+                        , payload = Nothing
+                        , documentation = documentation
                         }
-            )
+
+                Common.Object _ [ ( propName, field ) ] ->
+                    if field.required then
+                        Just
+                            { tagName = propName
+                            , payload = Just field.type_
+                            , documentation = documentation
+                            }
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+    in
+    types
+        |> List.map tryVariant
+        |> Maybe.Extra.combine
+        |> Maybe.andThen NonEmpty.fromList
 
 
 {-| Transform an object schema's named and inherited (via $ref) properties to a type
@@ -1918,6 +2020,55 @@ toVariantName oneOfName variantName =
     oneOfName ++ "__" ++ Common.toTypeName variantName
 
 
+externalTaggedOneOfDeclarations :
+    FastDict.Dict OneOfName (List Common.ExternalTaggedVariantData)
+    -> CliMonad (List CliMonad.Declaration)
+externalTaggedOneOfDeclarations enums =
+    FastDict.toList enums
+        |> CliMonad.combineMap
+            (\entry ->
+                externalTaggedOneOfDeclaration entry
+                    |> CliMonad.withPath (Common.UnsafeName (Tuple.first entry))
+            )
+
+
+externalTaggedOneOfDeclaration :
+    ( OneOfName, List Common.ExternalTaggedVariantData )
+    -> CliMonad CliMonad.Declaration
+externalTaggedOneOfDeclaration ( typeName, variants ) =
+    let
+        variantDecl : Common.ExternalTaggedVariantData -> CliMonad Elm.Variant
+        variantDecl variant =
+            let
+                varName : String
+                varName =
+                    toVariantName typeName variant.tagName
+            in
+            case variant.payload of
+                Nothing ->
+                    CliMonad.succeed (Elm.variant varName)
+
+                Just payloadType ->
+                    typeToAnnotationWithNullable payloadType
+                        |> CliMonad.map
+                            (\ann -> Elm.variantWith varName [ ann ])
+                        |> CliMonad.withPath variant.tagName
+    in
+    variants
+        |> CliMonad.combineMap variantDecl
+        |> CliMonad.map
+            (\decl ->
+                { moduleName = Common.Types Common.Schema
+                , name = typeName
+                , group = "One of"
+                , declaration =
+                    decl
+                        |> Elm.customType typeName
+                        |> Elm.exposeConstructor
+                }
+            )
+
+
 {-| Transform an OpenAPI type into an Elm annotation. Nullable values are represented using Nullable.
 -}
 typeToAnnotationWithNullable : Common.Type -> CliMonad Elm.Annotation.Annotation
@@ -1989,6 +2140,9 @@ typeToAnnotationWithNullable type_ =
 
         Common.OneOf oneOfName oneOfData ->
             oneOfAnnotation oneOfName (NonEmpty.toList oneOfData)
+
+        Common.ExternalTaggedOneOf typeName variants ->
+            externalTaggedOneOfAnnotation typeName (NonEmpty.toList variants)
 
         Common.Value ->
             CliMonad.succeed Gen.Json.Encode.annotation_.value
@@ -2075,6 +2229,9 @@ typeToAnnotationWithMaybe type_ =
 
         Common.OneOf oneOfName oneOfData ->
             oneOfAnnotation oneOfName (NonEmpty.toList oneOfData)
+
+        Common.ExternalTaggedOneOf typeName variants ->
+            externalTaggedOneOfAnnotation typeName (NonEmpty.toList variants)
 
         Common.Value ->
             CliMonad.succeed Gen.Json.Encode.annotation_.value
@@ -2367,6 +2524,48 @@ typeToEncoder type_ =
                     )
                     (CliMonad.moduleToNamespace (Common.Types Common.Schema))
 
+        Common.ExternalTaggedOneOf typeName variants ->
+            variants
+                |> NonEmpty.toList
+                |> CliMonad.combineMap
+                    (\variant ->
+                        case variant.payload of
+                            Nothing ->
+                                CliMonad.moduleToNamespace (Common.Types Common.Schema)
+                                    |> CliMonad.map
+                                        (\importFrom ->
+                                            Elm.Case.branch
+                                                (Elm.Arg.customType (toVariantName typeName variant.tagName) ())
+                                                (\_ -> Gen.Json.Encode.call_.string (Elm.string (Common.unwrapUnsafe variant.tagName)))
+                                        )
+
+                            Just payloadType ->
+                                CliMonad.map2
+                                    (\ann variantEncoder ->
+                                        Elm.Case.branch
+                                            (Elm.Arg.customType (toVariantName typeName variant.tagName) identity
+                                                |> Elm.Arg.item (Elm.Arg.varWith "content" ann)
+                                            )
+                                            (\content ->
+                                                Gen.Json.Encode.object
+                                                    [ Elm.tuple
+                                                        (Elm.string (Common.unwrapUnsafe variant.tagName))
+                                                        (variantEncoder content)
+                                                    ]
+                                            )
+                                    )
+                                    (typeToAnnotationWithNullable payloadType)
+                                    (typeToEncoder payloadType)
+                                    |> CliMonad.withPath variant.tagName
+                    )
+                |> CliMonad.map2
+                    (\importFrom branches rec ->
+                        Elm.Case.custom rec
+                            (Elm.Annotation.named importFrom typeName)
+                            branches
+                    )
+                    (CliMonad.moduleToNamespace (Common.Types Common.Schema))
+
         Common.Bytes ->
             CliMonad.todo "Encoder for bytes not implemented"
                 |> CliMonad.map (\encoder _ -> encoder)
@@ -2406,6 +2605,19 @@ oneOfAnnotation oneOfName oneOfData =
                     oneOfName
                     |> CliMonad.succeedWith
                         (FastDict.singleton oneOfName oneOfData)
+            )
+
+
+externalTaggedOneOfAnnotation : Common.TypeName -> List Common.ExternalTaggedVariantData -> CliMonad Elm.Annotation.Annotation
+externalTaggedOneOfAnnotation typeName variants =
+    CliMonad.moduleToNamespace (Common.Types Common.Schema)
+        |> CliMonad.andThen
+            (\importFrom ->
+                Elm.Annotation.named
+                    importFrom
+                    typeName
+                    |> CliMonad.succeedWithExternalTagged
+                        (FastDict.singleton typeName variants)
             )
 
 
@@ -2723,6 +2935,69 @@ typeToDecoder type_ =
                     )
                     (CliMonad.moduleToNamespace (Common.Types Common.Schema))
 
+        Common.ExternalTaggedOneOf typeName variants ->
+            variants
+                |> NonEmpty.toList
+                |> CliMonad.combineMap
+                    (\variant ->
+                        let
+                            variantName : String
+                            variantName =
+                                toVariantName typeName variant.tagName
+                        in
+                        case variant.payload of
+                            Nothing ->
+                                CliMonad.moduleToNamespace (Common.Types Common.Schema)
+                                    |> CliMonad.map
+                                        (\importFrom ->
+                                            Gen.Json.Decode.string
+                                                |> Gen.Json.Decode.andThen
+                                                    (\str ->
+                                                        Elm.ifThen
+                                                            (Elm.Op.equal str (Elm.string (Common.unwrapUnsafe variant.tagName)))
+                                                            (Gen.Json.Decode.succeed
+                                                                (Elm.value
+                                                                    { importFrom = importFrom
+                                                                    , name = variantName
+                                                                    , annotation = Nothing
+                                                                    }
+                                                                )
+                                                            )
+                                                            (Gen.Json.Decode.call_.fail
+                                                                (Elm.Op.append
+                                                                    (Elm.string ("Expected " ++ Common.unwrapUnsafe variant.tagName ++ " but got "))
+                                                                    str
+                                                                )
+                                                            )
+                                                    )
+                                        )
+
+                            Just payloadType ->
+                                typeToDecoder payloadType
+                                    |> CliMonad.map2
+                                        (\importFrom innerDecoder ->
+                                            Gen.Json.Decode.field
+                                                (Common.unwrapUnsafe variant.tagName)
+                                                innerDecoder
+                                                |> Gen.Json.Decode.call_.map
+                                                    (Elm.value
+                                                        { importFrom = importFrom
+                                                        , name = variantName
+                                                        , annotation = Nothing
+                                                        }
+                                                    )
+                                        )
+                                        (CliMonad.moduleToNamespace (Common.Types Common.Schema))
+                                    |> CliMonad.withPath variant.tagName
+                    )
+                |> CliMonad.map2
+                    (\importFrom decoders ->
+                        decoders
+                            |> Gen.Json.Decode.oneOf
+                            |> Elm.withType (Elm.Annotation.named importFrom typeName)
+                    )
+                    (CliMonad.moduleToNamespace (Common.Types Common.Schema))
+
         Common.Bytes ->
             CliMonad.todo "Bytes decoder not implemented yet"
 
@@ -2888,6 +3163,18 @@ isTypeRecursive seen t =
 
         Common.OneOf _ alternatives ->
             CliMonad.findMap (\alternative -> isTypeRecursive seen alternative.type_) (NonEmpty.toList alternatives)
+
+        Common.ExternalTaggedOneOf _ alternatives ->
+            CliMonad.findMap
+                (\alternative ->
+                    case alternative.payload of
+                        Just payload ->
+                            isTypeRecursive seen payload
+
+                        Nothing ->
+                            CliMonad.succeed Nothing
+                )
+                (NonEmpty.toList alternatives)
 
         Common.List c ->
             isTypeRecursive seen c

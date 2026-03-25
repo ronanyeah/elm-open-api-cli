@@ -6,6 +6,7 @@ module Common exposing
     , Module(..)
     , Object
     , OneOfData
+    , ExternalTaggedVariantData
     , Package(..)
     , RefTo
     , RequestBody
@@ -460,6 +461,7 @@ type Type
       -- The type declared in additionalProperties, and a list of normal properties
     | Dict { type_ : Type, documentation : Maybe String } Object
     | OneOf TypeName ( OneOfData, List OneOfData )
+    | ExternalTaggedOneOf TypeName (NonEmpty.NonEmpty ExternalTaggedVariantData)
     | Enum ( UnsafeName, List UnsafeName )
     | Value
     | Ref (RefTo Schema)
@@ -516,6 +518,13 @@ type alias Object =
 type alias OneOfData =
     { name : UnsafeName
     , type_ : Type
+    , documentation : Maybe String
+    }
+
+
+type alias ExternalTaggedVariantData =
+    { tagName : UnsafeName
+    , payload : Maybe Type
     , documentation : Maybe String
     }
 

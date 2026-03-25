@@ -1,7 +1,7 @@
 module CliMonad exposing
     ( CliMonad, Message, OneOfName, Path, Declaration
     , run, stepOrFail
-    , succeed, succeedWith, fail, fromResult
+    , succeed, succeedWith, succeedWithExternalTagged, fail, fromResult
     , map, map2, map3
     , andThen, andThen2, andThen3, andThen4, combine, combineDict, combineMap, foldl, any, findMap
     , errorToWarning, getApiSpec, enumName, moduleToNamespace, getOrCacheIsRecursive, getOrCacheType
@@ -16,7 +16,7 @@ module CliMonad exposing
 
 @docs CliMonad, Message, OneOfName, Path, Declaration
 @docs run, stepOrFail
-@docs succeed, succeedWith, fail, fromResult
+@docs succeed, succeedWith, succeedWithExternalTagged, fail, fromResult
 @docs map, map2, map3
 @docs andThen, andThen2, andThen3, andThen4, combine, combineDict, combineMap, foldl, any, findMap
 @docs errorToWarning, getApiSpec, enumName, moduleToNamespace, getOrCacheIsRecursive, getOrCacheType
@@ -36,6 +36,7 @@ import Common
 import Dict exposing (Dict)
 import Elm
 import Elm.Annotation
+import Elm.Arg
 import FastDict
 import FastSet
 import Gen.Debug
@@ -107,6 +108,7 @@ type alias Cache =
 type alias Output =
     { warnings : List Message
     , oneOfs : FastDict.Dict OneOfName (List Common.OneOfData)
+    , externalTaggedOneOfs : FastDict.Dict OneOfName (List Common.ExternalTaggedVariantData)
     , requiredPackages : FastSet.Set String
     , sharedDeclarations : FastDict.Dict String { value : Elm.Expression, group : String }
     }
@@ -126,7 +128,9 @@ Automatically appends the needed `oneOf` declarations.
 
 -}
 run :
-    (FastDict.Dict OneOfName (List Common.OneOfData) -> CliMonad (List Declaration))
+    { oneOfDeclarations : FastDict.Dict OneOfName (List Common.OneOfData) -> CliMonad (List Declaration)
+    , externalTaggedOneOfDeclarations : FastDict.Dict OneOfName (List Common.ExternalTaggedVariantData) -> CliMonad (List Declaration)
+    }
     ->
         { openApi : OpenApi
         , generateTodos : Bool
@@ -145,7 +149,7 @@ run :
             , warnings : List Message
             , requiredPackages : FastSet.Set String
             }
-run oneOfDeclarations input (CliMonad x) =
+run declarationGenerators input (CliMonad x) =
     let
         internalInput : Input
         internalInput =
@@ -171,8 +175,12 @@ run oneOfDeclarations input (CliMonad x) =
             (\( decls, output, cache ) ->
                 let
                     (CliMonad h) =
-                        oneOfDeclarations output.oneOfs
+                        declarationGenerators.oneOfDeclarations output.oneOfs
                             |> withPath (Common.UnsafeName "While generating `oneOf`s")
+
+                    (CliMonad h2) =
+                        declarationGenerators.externalTaggedOneOfDeclarations output.externalTaggedOneOfs
+                            |> withPath (Common.UnsafeName "While generating externally tagged `oneOf`s")
 
                     declarationsForFormats : Output -> List Declaration
                     declarationsForFormats out =
@@ -188,14 +196,26 @@ run oneOfDeclarations input (CliMonad x) =
                                 )
                 in
                 h internalInput cache
-                    |> Result.map
-                        (\( oneOfDecls, oneOfOutput, _ ) ->
-                            { declarations = decls ++ oneOfDecls ++ declarationsForFormats output ++ declarationsForFormats oneOfOutput
-                            , warnings =
-                                (oneOfOutput.warnings ++ output.warnings)
-                                    |> List.reverse
-                            , requiredPackages = FastSet.union output.requiredPackages oneOfOutput.requiredPackages
-                            }
+                    |> Result.andThen
+                        (\( oneOfDecls, oneOfOutput, cache2 ) ->
+                            h2 internalInput cache2
+                                |> Result.map
+                                    (\( taggedDecls, taggedOutput, _ ) ->
+                                        { declarations =
+                                            decls
+                                                ++ oneOfDecls
+                                                ++ taggedDecls
+                                                ++ declarationsForFormats output
+                                                ++ declarationsForFormats oneOfOutput
+                                                ++ declarationsForFormats taggedOutput
+                                        , warnings =
+                                            (taggedOutput.warnings ++ oneOfOutput.warnings ++ output.warnings)
+                                                |> List.reverse
+                                        , requiredPackages =
+                                            FastSet.union output.requiredPackages oneOfOutput.requiredPackages
+                                                |> FastSet.union taggedOutput.requiredPackages
+                                        }
+                                    )
                         )
             )
 
@@ -263,6 +283,7 @@ emptyOutput : Output
 emptyOutput =
     { warnings = []
     , oneOfs = FastDict.empty
+    , externalTaggedOneOfs = FastDict.empty
     , requiredPackages = FastSet.empty
     , sharedDeclarations = FastDict.empty
     }
@@ -380,6 +401,11 @@ succeedWith oneOfs x =
     CliMonad (\_ cache -> Ok ( x, { emptyOutput | oneOfs = oneOfs }, cache ))
 
 
+succeedWithExternalTagged : FastDict.Dict OneOfName (List Common.ExternalTaggedVariantData) -> a -> CliMonad a
+succeedWithExternalTagged externalTaggedOneOfs x =
+    CliMonad (\_ cache -> Ok ( x, { emptyOutput | externalTaggedOneOfs = externalTaggedOneOfs }, cache ))
+
+
 map : (a -> b) -> CliMonad a -> CliMonad b
 map f (CliMonad x) =
     CliMonad
@@ -412,6 +438,7 @@ mergeOutput : Output -> Output -> Output
 mergeOutput l r =
     { warnings = l.warnings ++ r.warnings
     , oneOfs = FastDict.union l.oneOfs r.oneOfs
+    , externalTaggedOneOfs = FastDict.union l.externalTaggedOneOfs r.externalTaggedOneOfs
     , requiredPackages = FastSet.union l.requiredPackages r.requiredPackages
     , sharedDeclarations = FastDict.union l.sharedDeclarations r.sharedDeclarations
     }
@@ -1014,11 +1041,16 @@ refToDecoder ref =
     in
     map2
         (\importFrom ann ->
-            Elm.value
-                { importFrom = importFrom
-                , name = "decode" ++ Common.toTypeName name
-                , annotation = Just (Gen.Json.Decode.annotation_.decoder ann)
-                }
+            Gen.Json.Decode.call_.lazy
+                (Elm.fn (Elm.Arg.var "_")
+                    (\_ ->
+                        Elm.value
+                            { importFrom = importFrom
+                            , name = "decode" ++ Common.toTypeName name
+                            , annotation = Just (Gen.Json.Decode.annotation_.decoder ann)
+                            }
+                    )
+                )
         )
         (moduleToNamespace (Common.Json component))
         (refToAnnotation ref)

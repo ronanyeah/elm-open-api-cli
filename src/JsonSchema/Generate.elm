@@ -64,6 +64,9 @@ schemaToDeclarations component name schema =
                     Common.Enum enumVariants ->
                         enumToDeclarations component name documentation enumVariants
 
+                    Common.ExternalTaggedOneOf _ variants ->
+                        externalTaggedEnumToDeclarations component name documentation variants
+
                     _ ->
                         nonEnumToDeclarations component name schema documentation type_
             )
@@ -233,6 +236,77 @@ enumToDeclarations component name documentation enumVariants =
             }
         )
         (CliMonad.moduleToNamespace (Common.Types component))
+    ]
+        |> CliMonad.combine
+
+
+externalTaggedEnumToDeclarations :
+    Common.Component
+    -> Common.UnsafeName
+    -> Maybe String
+    -> NonEmpty.NonEmpty Common.ExternalTaggedVariantData
+    -> CliMonad (List CliMonad.Declaration)
+externalTaggedEnumToDeclarations component name documentation variants =
+    let
+        typeName : Common.TypeName
+        typeName =
+            Common.toTypeName name
+
+        renamedType : Common.Type
+        renamedType =
+            Common.ExternalTaggedOneOf typeName variants
+    in
+    [ -- Type declaration
+      SchemaUtils.externalTaggedOneOfDeclaration ( typeName, NonEmpty.toList variants )
+        |> CliMonad.map
+            (\decl ->
+                { decl
+                    | moduleName = Common.Types component
+                    , declaration =
+                        decl.declaration
+                            |> (case documentation of
+                                    Nothing ->
+                                        identity
+
+                                    Just doc ->
+                                        Elm.withDocumentation doc
+                               )
+                }
+            )
+
+    -- Decoder
+    , CliMonad.map2
+        (\importFrom decoder ->
+            { moduleName = Common.Json component
+            , name = "decode" ++ typeName
+            , declaration =
+                Elm.declaration ("decode" ++ typeName)
+                    (decoder
+                        |> Elm.withType (Gen.Json.Decode.annotation_.decoder (Elm.Annotation.named importFrom typeName))
+                    )
+                    |> Elm.expose
+            , group = "Decoders"
+            }
+        )
+        (CliMonad.moduleToNamespace (Common.Types component))
+        (SchemaUtils.typeToDecoder renamedType)
+
+    -- Encoder
+    , CliMonad.map2
+        (\importFrom encoder ->
+            { moduleName = Common.Json component
+            , name = "encode" ++ typeName
+            , declaration =
+                Elm.declaration ("encode" ++ typeName)
+                    (Elm.functionReduced "rec" encoder
+                        |> Elm.withType (Elm.Annotation.function [ Elm.Annotation.named importFrom typeName ] Gen.Json.Encode.annotation_.value)
+                    )
+                    |> Elm.expose
+            , group = "Encoders"
+            }
+        )
+        (CliMonad.moduleToNamespace (Common.Types component))
+        (SchemaUtils.typeToEncoder renamedType)
     ]
         |> CliMonad.combine
 
